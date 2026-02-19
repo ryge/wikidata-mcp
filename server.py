@@ -8,7 +8,10 @@ AI assistants to query the Wikidata knowledge base for facts and information.
 The server exposes tools for executing SPARQL queries and searching entities.
 """
 
+import asyncio
 import logging
+import os
+import time
 from typing import Optional, Dict, Any, List
 import httpx
 from fastmcp import FastMCP
@@ -26,6 +29,110 @@ logger = logging.getLogger(__name__)
 # Wikidata SPARQL endpoint
 WIKIDATA_ENDPOINT = "https://query.wikidata.org/sparql"
 WIKIDATA_ENTITY_SEARCH = "https://www.wikidata.org/w/api.php"
+USER_AGENT = "MCP-Bot/1.0 (https://github.com/ryge/wikidata-mcp; wikidata-bot@ryge.org) wikidata-MCP/0.1"
+
+# Rate limit: max requests per second (configurable via env var).
+# Default is 0.2 req/s (1 request per 5 seconds) to avoid triggering
+# Wikimedia's CDN rate-limiter on the SPARQL endpoint.
+RATE_LIMIT_RPS = float(os.environ.get("WIKIDATA_MCP_RPS", "0.2"))
+
+
+class RateLimiter:
+    """Token-bucket rate limiter that enforces a max requests-per-second limit."""
+
+    def __init__(self, rps: float):
+        self._min_interval = 1.0 / rps
+        self._lock = asyncio.Lock()
+        self._last_request: float = 0.0
+
+    async def acquire(self):
+        async with self._lock:
+            now = time.monotonic()
+            wait = self._min_interval - (now - self._last_request)
+            if wait > 0:
+                logger.debug(f"Rate limiter: waiting {wait:.3f}s")
+                await asyncio.sleep(wait)
+            self._last_request = time.monotonic()
+
+
+_rate_limiter = RateLimiter(RATE_LIMIT_RPS)
+logger.info(f"Rate limit set to {RATE_LIMIT_RPS} req/s")
+
+# Retry settings
+MAX_RETRIES = int(os.environ.get("WIKIDATA_MCP_MAX_RETRIES", "3"))
+INITIAL_BACKOFF = 2.0  # seconds
+
+
+async def request_with_retry(
+    client: httpx.AsyncClient,
+    method: str,
+    url: str,
+    **kwargs,
+) -> httpx.Response:
+    """
+    Make an HTTP request with retry + exponential backoff on 429.
+
+    Wikimedia's SPARQL endpoint returns 429 when transiently rate-limited and
+    403 when the IP has been blocked at the CDN layer.  These require different
+    handling:
+      - 429: respect Retry-After (or back off) and retry — the server is
+             asking us to slow down temporarily.
+      - 403: raise immediately — retrying only deepens the CDN block.
+    """
+    last_exc = None
+    for attempt in range(MAX_RETRIES + 1):
+        await _rate_limiter.acquire()
+        try:
+            response = await getattr(client, method)(url, **kwargs)
+
+            if response.status_code == 403:
+                # CDN-level IP block — do NOT retry, it makes the block worse.
+                logger.error(
+                    f"HTTP 403 from {url} — IP blocked at CDN layer. "
+                    "Stop retrying; the block will expire on its own."
+                )
+                response.raise_for_status()
+
+            if response.status_code != 429:
+                response.raise_for_status()
+                return response
+
+            # 429 — transient rate limit; back off and retry
+            retry_after = response.headers.get("Retry-After")
+            if retry_after:
+                wait = float(retry_after)
+            else:
+                wait = INITIAL_BACKOFF * (2 ** attempt)
+
+            if attempt == MAX_RETRIES:
+                logger.warning(
+                    f"HTTP 429 from {url} — giving up after "
+                    f"{MAX_RETRIES + 1} attempts"
+                )
+                response.raise_for_status()  # give up — raise the error
+
+            logger.warning(
+                f"HTTP 429 from {url} "
+                f"(attempt {attempt + 1}/{MAX_RETRIES + 1}), "
+                f"retrying in {wait:.1f}s"
+            )
+            await asyncio.sleep(wait)
+
+        except httpx.HTTPStatusError:
+            raise
+        except Exception as e:
+            last_exc = e
+            if attempt == MAX_RETRIES:
+                raise
+            wait = INITIAL_BACKOFF * (2 ** attempt)
+            logger.warning(
+                f"Request error ({e}) on attempt {attempt + 1}/{MAX_RETRIES + 1}, "
+                f"retrying in {wait:.1f}s"
+            )
+            await asyncio.sleep(wait)
+
+    raise last_exc  # should not reach here
+
 
 # Create the MCP server
 mcp = FastMCP("Wikidata SPARQL Server")
@@ -68,7 +175,7 @@ async def sparql_query(
     
     # Prepare headers
     headers = {
-        "User-Agent": "Wikidata-MCP-Server/1.0",
+        "User-Agent": USER_AGENT,
         "Accept": "application/sparql-results+json" if format == "json" else "application/sparql-results+xml"
     }
     
@@ -79,17 +186,14 @@ async def sparql_query(
     }
     
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            response = await client.get(
-                WIKIDATA_ENDPOINT,
-                params=params,
-                headers=headers
+        async with httpx.AsyncClient(timeout=timeout, http2=True) as client:
+            response = await request_with_retry(
+                client, "get", WIKIDATA_ENDPOINT,
+                params=params, headers=headers,
             )
-            response.raise_for_status()
-            
+
             if format == "json":
                 result = response.json()
-                # Add metadata
                 result["_metadata"] = {
                     "query": query,
                     "endpoint": WIKIDATA_ENDPOINT,
@@ -98,7 +202,7 @@ async def sparql_query(
                 return result
             else:
                 return {"xml": response.text}
-                
+
     except httpx.TimeoutException:
         return {
             "error": "Query timeout",
@@ -157,19 +261,17 @@ async def search_entities(
         params["type"] = type
     
     headers = {
-        "User-Agent": "Wikidata-MCP-Server/1.0 (https://github.com/your-repo; contact@example.com)"
+        "User-Agent": USER_AGENT
     }
     
     try:
-        async with httpx.AsyncClient(timeout=10) as client:
-            response = await client.get(
-                WIKIDATA_ENTITY_SEARCH,
-                params=params,
-                headers=headers
+        async with httpx.AsyncClient(timeout=30, http2=True) as client:
+            response = await request_with_retry(
+                client, "get", WIKIDATA_ENTITY_SEARCH,
+                params=params, headers=headers,
             )
-            response.raise_for_status()
             data = response.json()
-            
+
             results = []
             for entity in data.get("search", []):
                 results.append({
@@ -179,9 +281,9 @@ async def search_entities(
                     "url": entity.get("concepturi", ""),
                     "match": entity.get("match", {})
                 })
-            
+
             return results
-            
+
     except Exception as e:
         logger.error(f"Error searching entities: {e}")
         return [{
@@ -217,19 +319,17 @@ async def get_entity_info(
     }
     
     headers = {
-        "User-Agent": "Wikidata-MCP-Server/1.0 (https://github.com/your-repo; contact@example.com)"
+        "User-Agent": USER_AGENT
     }
     
     try:
-        async with httpx.AsyncClient(timeout=10) as client:
-            response = await client.get(
-                WIKIDATA_ENTITY_SEARCH,
-                params=params,
-                headers=headers
+        async with httpx.AsyncClient(timeout=30, http2=True) as client:
+            response = await request_with_retry(
+                client, "get", WIKIDATA_ENTITY_SEARCH,
+                params=params, headers=headers,
             )
-            response.raise_for_status()
             data = response.json()
-            
+
             if "entities" in data and entity_id in data["entities"]:
                 entity = data["entities"][entity_id]
                 
@@ -414,6 +514,9 @@ def main():
     
     # Check command line arguments for transport preference
     if len(sys.argv) > 1 and sys.argv[1] == "--http":
+        logger.info("Starting Wikidata MCP server with HTTP transport on port 8000")
+        mcp.run(transport="http")
+    elif len(sys.argv) > 1 and sys.argv[1] == "--sse":
         logger.info("Starting Wikidata MCP server with HTTP transport on port 8000")
         mcp.run(transport="sse")
     else:
